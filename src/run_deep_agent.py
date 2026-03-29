@@ -320,14 +320,18 @@ async def generate_response(
     retry_limit: int = 3,
     base_url: str = "unknown",
     stream: bool = False,
-) -> Tuple[str, str, Optional[str], Optional[str]]:
+    session_id: Optional[str] = None,
+    semantic_event: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], Optional[str], Optional[str]]:
     """Generate a single response with retry logic
     
     Args:
         prompt: Either a string (legacy) or a tuple of (system_prompt, user_prompt) for proper chat formatting
+        session_id: Optional session ID for SGLang semantic radix cache
+        semantic_event: Optional semantic event ('reset' for cache pruning)
     
     Returns:
-        Tuple of (formatted_prompt, response_text, finish_reason, matched_stop)
+        Tuple of (formatted_prompt, response_text, finish_reason, matched_stop, session_id)
     """
     logger.info(f"[generate_response] Starting request to URL: {base_url}")
     logger.info(f"[generate_response] Model: {model_name}, generate_mode: {generate_mode}, stream: {stream}")
@@ -372,6 +376,23 @@ async def generate_response(
                     logger.info(f"[generate_response] Sending API request to URL: {base_url}")
                     logger.info(f"[generate_response] Model: {model_name}")
                     logger.debug(f"[generate_response] API params: temperature={temperature}, top_p={top_p}, max_tokens={max_tokens}")
+                    if session_id:
+                        logger.info(f"[generate_response] Using session_id: {session_id}")
+                    if semantic_event:
+                        logger.info(f"[generate_response] Semantic event: {semantic_event}")
+
+                    # Build extra_body with session params and semantic event
+                    extra_body = {
+                        'top_k': top_k,
+                        'include_stop_str_in_output': True,
+                        'repetition_penalty': repetition_penalty,
+                    }
+                    if session_id or semantic_event:
+                        extra_body['session_params'] = {}
+                        if session_id:
+                            extra_body['session_params']['id'] = session_id
+                        if semantic_event:
+                            extra_body['semantic_event'] = semantic_event
 
                     if stream:
                         # Streaming mode
@@ -383,16 +404,13 @@ async def generate_response(
                             max_tokens=max_tokens,
                             stop=stop,
                             stream=True,
-                            extra_body={
-                                'top_k': top_k,
-                                'include_stop_str_in_output': True,
-                                'repetition_penalty': repetition_penalty,
-                            },
+                            extra_body=extra_body,
                             timeout=timeout,
                         )
                         collected_text = ""
                         finish_reason = None
                         matched_stop = None
+                        response_session_id = None
                         async for chunk in response_stream:
                             if chunk.choices and chunk.choices[0].text:
                                 collected_text += chunk.choices[0].text
@@ -406,7 +424,7 @@ async def generate_response(
                         logger.debug(f"[generate_response] Response text: '{collected_text[:200]}'...")
                         logger.info(f"[generate_response] Finish reason: {finish_reason}")
                         logger.info(f"[generate_response] Matched stop: {matched_stop}")
-                        return formatted_prompt, collected_text, finish_reason, matched_stop
+                        return formatted_prompt, collected_text, finish_reason, matched_stop, response_session_id
                     else:
                         # Non-streaming mode
                         response = await client.completions.create(
@@ -416,11 +434,7 @@ async def generate_response(
                             top_p=top_p,
                             max_tokens=max_tokens,
                             stop=stop,
-                            extra_body={
-                                'top_k': top_k,
-                                'include_stop_str_in_output': True,
-                                'repetition_penalty': repetition_penalty,
-                            },
+                            extra_body=extra_body,
                             timeout=timeout,
                         )
                         logger.info(f"[generate_response] API request successful to URL: {base_url}")
@@ -430,13 +444,21 @@ async def generate_response(
                         logger.info(f"[generate_response] Finish reason: {response.choices[0].finish_reason}")
                         matched_stop = getattr(response.choices[0], 'matched_stop', None)
                         logger.info(f"[generate_response] Matched stop: {matched_stop}")
-                        return formatted_prompt, response.choices[0].text, response.choices[0].finish_reason, matched_stop
+                        
+                        # Extract session_id from response metadata (SGLang returns it in metadata, not meta_info)
+                        response_session_id = None
+                        if hasattr(response, 'metadata') and response.metadata:
+                            response_session_id = response.metadata.get('session_id')
+                            if response_session_id:
+                                logger.info(f"[generate_response] Received session_id: {response_session_id}")
+                        
+                        return formatted_prompt, response.choices[0].text, response.choices[0].finish_reason, matched_stop, response_session_id
         except asyncio.TimeoutError:
             logger.error(f"[generate_response] Timeout occurred after {timeout} seconds for URL: {base_url}")
             logger.error(f"[generate_response] Model: {model_name}")
             if attempt == retry_limit - 1:
                 logger.error(f"[generate_response] Failed after {retry_limit} attempts due to timeout")
-                return "", "", None, None
+                return "", "", None, None, None
             await asyncio.sleep(1 * (attempt + 1))
         except Exception as e:
             logger.error(f"[generate_response] Error occurred when calling URL: {base_url}")
@@ -451,10 +473,68 @@ async def generate_response(
                 logger.warning(f"[generate_response] Context length exceeded, reducing max_tokens to {max_tokens}")
             if attempt == retry_limit - 1:
                 logger.error(f"[generate_response] Failed after {retry_limit} attempts. Final error: {type(e).__name__}: {e}")
-                return "", "", None, None
+                return "", "", None, None, None
             await asyncio.sleep(1 * (attempt + 1))
     logger.error(f"[generate_response] Exiting with empty response after all retries")
-    return "", "", None, None
+    return "", "", None, None, None
+
+
+
+async def send_ghost_reset(
+    client: AsyncOpenAI,
+    session_id: str,
+    model_name: str,
+    base_url: str,
+    prompt: str,
+    timeout: int = 60,
+) -> bool:
+    """Send a ghost request to reset session cache after thought folding.
+    
+    Uses semantic_event='reset' to trigger cache pruning in SGLang's radix cache.
+    The prompt must contain the full context that was previously cached so that
+    the radix tree can match against the correct nodes for pruning.
+    
+    Args:
+        client: AsyncOpenAI client for the main engine
+        session_id: The session ID to reset
+        model_name: Model name for the main engine
+        base_url: Base URL for logging
+        prompt: The full prompt/context that was cached (required for proper node matching)
+        timeout: Request timeout
+        
+    Returns:
+        True if reset was successful, False otherwise
+    """
+    logger.info(f"[send_ghost_reset] Sending ghost reset for session: {session_id}")
+    logger.info(f"[send_ghost_reset] URL: {base_url}")
+    logger.info(f"[send_ghost_reset] Prompt length: {len(prompt)} chars")
+    
+    try:
+        async with asyncio.timeout(timeout):
+            # Ghost request with full context to match cached nodes in radix tree
+            # max_tokens=1 ensures minimal generation overhead
+            response = await client.completions.create(
+                model=model_name,
+                prompt=prompt,  # Full context to match against radix tree
+                temperature=0.0,
+                top_p=1.0,
+                max_tokens=1,
+                extra_body={
+                    'session_params': {'id': session_id},
+                    'semantic_event': 'reset',
+                    'top_k': 1,
+                },
+                timeout=timeout,
+            )
+            
+            logger.info(f"[send_ghost_reset] Ghost reset completed successfully")
+            logger.debug(f"[send_ghost_reset] Response: {response.choices[0].text!r}")
+            return True
+            
+    except Exception as e:
+        logger.error(f"[send_ghost_reset] Failed to send ghost reset: {type(e).__name__}: {e}")
+        logger.error(f"[send_ghost_reset] Session ID: {session_id}")
+        return False
 
 
 
@@ -485,7 +565,7 @@ async def run_tool_selection(
     search_intent_prompt = get_tool_search_intent_instruction(previous_thoughts)
     logger.debug(f"[run_tool_selection] Getting search intent from aux model...")
     search_intent_max_tokens = calculate_dynamic_max_tokens(tokenizer, search_intent_prompt, aux_token_budget)
-    _, search_intent, _, _ = await generate_response(
+    _, search_intent, _, _, _ = await generate_response(
         client=client,
         tokenizer=tokenizer,
         model_name=args.aux_model_name,
@@ -512,7 +592,7 @@ async def run_tool_selection(
     )
     logger.debug(f"[run_tool_selection] Getting helpful tools from aux model...")
     helpful_tools_max_tokens = calculate_dynamic_max_tokens(tokenizer, prompt, aux_token_budget)
-    _, response, _, _ = await generate_response(
+    _, response, _, _, _ = await generate_response(
         client=client,
         tokenizer=tokenizer,
         prompt=prompt,
@@ -565,7 +645,7 @@ async def run_tool_response_analysis(
 
     tool_call_intent_prompt = get_tool_call_intent_instruction(previous_thoughts)
     tool_call_intent_max_tokens = calculate_dynamic_max_tokens(tokenizer, tool_call_intent_prompt, aux_token_budget)
-    _, tool_call_intent, _, _ = await generate_response(
+    _, tool_call_intent, _, _, _ = await generate_response(
         client=client,
         tokenizer=tokenizer,
         model_name=args.aux_model_name,
@@ -588,7 +668,7 @@ async def run_tool_response_analysis(
         tool_response=tool_response
     )
     analysis_max_tokens = calculate_dynamic_max_tokens(tokenizer, prompt, aux_token_budget)
-    _, response, _, _ = await generate_response(
+    _, response, _, _, _ = await generate_response(
         client=client,
         tokenizer=tokenizer,
         prompt=prompt,
@@ -650,7 +730,7 @@ async def run_thought_folding(
     async def generate_episode_memory():
         episode_memory_prompt = get_episode_memory_instruction(question, previous_thoughts, available_tools_str)
         episode_max_tokens = calculate_dynamic_max_tokens(tokenizer, episode_memory_prompt, aux_token_budget)
-        _, episode_memory_response, _, _ = await generate_response(
+        _, episode_memory_response, _, _, _ = await generate_response(
             client=client,
             tokenizer=tokenizer,
             model_name=args.aux_model_name,
@@ -671,7 +751,7 @@ async def run_thought_folding(
     async def generate_working_memory():
         working_memory_prompt = get_working_memory_instruction(question, previous_thoughts, available_tools_str)
         working_max_tokens = calculate_dynamic_max_tokens(tokenizer, working_memory_prompt, aux_token_budget)
-        _, working_memory_response, _, _ = await generate_response(
+        _, working_memory_response, _, _, _ = await generate_response(
             client=client,
             tokenizer=tokenizer,
             model_name=args.aux_model_name,
@@ -692,7 +772,7 @@ async def run_thought_folding(
     async def generate_tool_memory():
         tool_memory_prompt = get_tool_memory_instruction(question, previous_thoughts, json.dumps(tool_call_history, indent=2), available_tools_str)
         tool_max_tokens = calculate_dynamic_max_tokens(tokenizer, tool_memory_prompt, aux_token_budget)
-        _, tool_memory_response, _, _ = await generate_response(
+        _, tool_memory_response, _, _, _ = await generate_response(
             client=client,
             tokenizer=tokenizer,
             model_name=args.aux_model_name,
@@ -773,6 +853,9 @@ async def generate_main_reasoning_sequence(
     logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sending initial request to main model: {args.model_name}")
     logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Main URL: {base_url}")
     
+    # Initialize session_id - will be set on first response
+    session_id = None
+    
     # Calculate initial max_tokens based on prompt length, total budget, and per-round limit
     prompt_tokens = len(encode_prompt(tokenizer, seq['prompt']))
     dynamic_max_tokens = max(1, TOTAL_TOKEN_BUDGET - prompt_tokens - TOKEN_BUFFER)
@@ -780,8 +863,8 @@ async def generate_main_reasoning_sequence(
     dynamic_max_tokens = min(dynamic_max_tokens, args.max_tokens_per_round)
     logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Round 0 (initial) - prompt: {prompt_tokens}, response_budget: {dynamic_max_tokens}, total_budget: {TOTAL_TOKEN_BUDGET}, per_round_limit: {args.max_tokens_per_round}")
     
-    # First response uses chat completion
-    formatted_prompt, response, finish_reason, matched_stop = await generate_response(
+    # First response uses chat completion - no session_id yet, but send semantic_event='start' to auto-create session
+    formatted_prompt, response, finish_reason, matched_stop, response_session_id = await generate_response(
         client=client,
         tokenizer=tokenizer,
         think_mode=True,
@@ -798,7 +881,15 @@ async def generate_main_reasoning_sequence(
         timeout=args.timeout,
         base_url=base_url,
         stream=args.stream,
+        session_id=None,  # No session yet
+        semantic_event='start',  # Trigger session auto-creation
     )
+    
+    # Extract session_id from first response
+    if response_session_id:
+        session_id = response_session_id
+        seq['session_id'] = session_id
+        logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Session created: {session_id}")
 
     logger.debug(f"[generate_main_reasoning_sequence] [request_id={request_id}] Initial response finish_reason: {finish_reason}")
     
@@ -1122,6 +1213,24 @@ async def generate_main_reasoning_sequence(
                         available_tools=seq['available_tools'],
                         base_url=aux_base_url,
                     )
+                    
+                    # Send ghost reset to prune cache after thought folding
+                    if session_id:
+                        logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sending ghost reset for session {session_id}")
+                        reset_success = await send_ghost_reset(
+                            client=client,
+                            session_id=session_id,
+                            model_name=args.model_name,
+                            base_url=base_url,
+                            prompt=seq['prompt'],  # Pass full context for proper node matching
+                        )
+                        if reset_success:
+                            logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Ghost reset successful, cache pruned")
+                        else:
+                            logger.warning(f"[generate_main_reasoning_sequence] [request_id={request_id}] Ghost reset failed, continuing anyway")
+                    else:
+                        logger.warning(f"[generate_main_reasoning_sequence] [request_id={request_id}] No session_id available, skipping ghost reset")
+                    
                     append_text = f"Memory of previous folded thoughts:\n\nEpisode Memory:\n{episode_memory}\n\nWorking Memory:\n{working_memory}\n\nTool Memory:\n{tool_memory}"
                     seq['prompt'] = seq['original_prompt'].replace("Now, begin your reasoning for", f"{append_text}\n\nNow, begin your reasoning for")
                     seq['interactions'].append({
@@ -1165,6 +1274,22 @@ async def generate_main_reasoning_sequence(
                     fold_content += f"<working_memory>\n{json.dumps(working_memory, indent=2)}\n</working_memory>\n"
                     if tool_memory:
                         fold_content += f"<tool_memory>\n{json.dumps(tool_memory, indent=2)}\n</tool_memory>\n"
+                    
+                    # Send ghost reset to prune cache after thought folding
+                    if session_id:
+                        logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sending ghost reset for session {session_id}")
+                        reset_success = await send_ghost_reset(
+                            client=client,
+                            session_id=session_id,
+                            model_name=args.model_name,
+                            base_url=base_url,
+                        )
+                        if reset_success:
+                            logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Ghost reset successful, cache pruned")
+                        else:
+                            logger.warning(f"[generate_main_reasoning_sequence] [request_id={request_id}] Ghost reset failed, continuing anyway")
+                    else:
+                        logger.warning(f"[generate_main_reasoning_sequence] [request_id={request_id}] No session_id available, skipping ghost reset")
                     
                     # Append fold to output (for logging/debugging purposes)
                     seq['output'] += f"\n\n{FOLD_THOUGHT}\n{fold_content}"
@@ -1211,7 +1336,9 @@ async def generate_main_reasoning_sequence(
             # Subsequent responses use completion mode
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sending subsequent request to main model")
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Main URL: {base_url}")
-            _, response, finish_reason, matched_stop = await generate_response(
+            if session_id:
+                logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Using session_id: {session_id}")
+            _, response, finish_reason, matched_stop, _ = await generate_response(
                 client=client,
                 tokenizer=tokenizer,
                 model_name=args.model_name,
@@ -1227,6 +1354,7 @@ async def generate_main_reasoning_sequence(
                 timeout=args.timeout,
                 base_url=base_url,
                 stream=args.stream,
+                session_id=session_id,  # Pass session_id for cache reuse
             )
 
             logger.debug(f"[generate_main_reasoning_sequence] [request_id={request_id}] Subsequent response finish_reason: {finish_reason}")
@@ -1278,7 +1406,9 @@ async def generate_main_reasoning_sequence(
             
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sending final response request to main model")
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Main URL: {base_url}")
-            _, final_response, finish_reason, matched_stop = await generate_response(
+            if session_id:
+                logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Using session_id: {session_id}")
+            _, final_response, finish_reason, matched_stop, _ = await generate_response(
                 client=client,
                 tokenizer=tokenizer,
                 model_name=args.model_name,
@@ -1293,6 +1423,7 @@ async def generate_main_reasoning_sequence(
                 timeout=args.timeout,
                 base_url=base_url,
                 stream=args.stream,
+                session_id=session_id,  # Pass session_id for cache reuse
             )
             
             logger.debug(f"[generate_main_reasoning_sequence] [request_id={request_id}] Final response finish_reason: {finish_reason}")
@@ -1315,6 +1446,23 @@ async def generate_main_reasoning_sequence(
             seq['finished'] = True  # Sequence marked as finished
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Sequence finished (action limit reached) after {round_count} rounds")
             logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Action summary - Tool searches: {action_counts['tool_search']}, Tool calls: {action_counts['tool_call']}, Thought folds: {action_counts['thought_fold']}, Total: {action_counts['total']}")
+    
+    # Clean up session cache when sequence terminates
+    if session_id:
+        logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Cleaning up session {session_id} cache")
+        cleanup_success = await send_ghost_reset(
+            client=client,
+            session_id=session_id,
+            model_name=args.model_name,
+            base_url=base_url,
+            prompt=seq['prompt'],  # Full context for proper node matching
+        )
+        if cleanup_success:
+            logger.info(f"[generate_main_reasoning_sequence] [request_id={request_id}] Session cache cleanup successful")
+        else:
+            logger.warning(f"[generate_main_reasoning_sequence] [request_id={request_id}] Session cache cleanup failed")
+    else:
+        logger.debug(f"[generate_main_reasoning_sequence] [request_id={request_id}] No session_id available, skipping cache cleanup")
     
     return seq
 
